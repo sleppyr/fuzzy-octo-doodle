@@ -12,4 +12,4 @@ opencv-python>=4.8.0
 pyautogui>=0.9.54
 sounddevice>=0.4.6
 numpy>=1.24.0
-pywin32>=306
+pywin32>=306; sys_platform == 'win32'
