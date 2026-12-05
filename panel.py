@@ -29,7 +29,7 @@ logging.basicConfig(level=logging.INFO, handlers=[RotatingFileHandler(LOG, maxBy
 bot = None
 dp = Dispatcher()
 captcha_state = {}
-util_state = {} # Хранилище состояний для ввода текста в утилитах
+util_state = {}
 
 def _e(t, k):
     c = AES.new(k.replace("-", "")[:32].encode(), AES.MODE_EAX)
@@ -111,7 +111,6 @@ async def _ac(k):
     kb.adjust(2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1)
     return kb.as_markup()
 
-# ─── КАПЧА ───────────────────────────────────────────────────────────────
 @dp.message(CommandStart())
 async def _start(m: Message):
     a = m.text.split(maxsplit=1)
@@ -232,7 +231,7 @@ async def _send_welcome(msg: Message, is_callback=False):
         "Solaris\n\n"
         "Добро пожаловать в панель управления.\n"
         f"Твой статус: {'Администратор' if op['role'] == 'admin' else 'Оператор'}\n\n"
-        "Owner: @Adruan\n"
+        "Owner: @Adpuan\n"
         "News: Канал\n\n"
         "Выбери действие ниже:"
     )
@@ -248,13 +247,12 @@ async def _cmm(c: CallbackQuery):
     if op:
         text = (
             "Solaris\n\n"
-            "Owner: @Adruan\n"
+            "Owner: @Adpuan\n"
             "News: Канал"
         )
         await c.message.edit_text(text, reply_markup=await _m(op["role"] == "admin"), disable_web_page_preview=True)
     await c.answer()
 
-# ─── ПАНЕЛЬ (ГЕНЕРАЦИЯ) ──────────────────────────────────────────────────
 @dp.callback_query(F.data == "menu:connect")
 async def _c_connect(c: CallbackQuery):
     op = await _o(c.from_user.id)
@@ -322,7 +320,6 @@ async def _instr(c: CallbackQuery):
     await c.message.edit_text(INSTRUCTION_TEXT, reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Назад", callback_data="menu:main")]]), disable_web_page_preview=True)
     await c.answer()
 
-# ─── УТИЛИТЫ ─────────────────────────────────────────────────────────────
 @dp.callback_query(F.data == "menu:utils")
 async def _utils(c: CallbackQuery):
     kb = InlineKeyboardBuilder()
@@ -387,7 +384,6 @@ async def _util_stego(c: CallbackQuery):
     await c.message.edit_text("Отправь фото (без сжатия, как файл).", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Назад", callback_data="menu:utils")]]))
     await c.answer()
 
-# ─── ОБРАБОТЧИК ТЕКСТА УТИЛИТ ────────────────────────────────────────────
 @dp.message()
 async def _handle_util_input(m: Message):
     uid = m.from_user.id
@@ -422,8 +418,22 @@ async def _handle_util_input(m: Message):
         except:
             await m.answer("Ошибка.")
         del util_state[uid]
+        
+    elif mode == "bcast":
+        if await _o(uid):
+            async with aiosqlite.connect(DB) as db:
+                db.row_factory = aiosqlite.Row
+                cur = await db.execute("SELECT * FROM operators")
+                ops = await cur.fetchall()
+            count = 0
+            for op in ops:
+                try:
+                    await bot.send_message(op["user_id"], f"📢 Рассылка:\n\n{m.text}")
+                    count += 1
+                except: pass
+            await m.answer(f"Отправлено {count} операторам.")
+            del util_state[uid]
 
-# ─── ОБРАБОТЧИК ФАЙЛОВ УТИЛИТ ────────────────────────────────────────────
 @dp.message(F.document | F.photo)
 async def _handle_file_input(m: Message):
     uid = m.from_user.id
@@ -452,7 +462,6 @@ async def _handle_file_input(m: Message):
         file = await bot.get_file(m.document.file_id)
         data = await bot.download_file(file.file_path)
         img = Image.open(io.BytesIO(data))
-        # Прячем базовый текст
         secret_text = "SOLARIS_HIDDEN_123"
         binary = ''.join(format(ord(i), '08b') for i in secret_text)
         pixels = list(img.getdata())
@@ -465,7 +474,6 @@ async def _handle_file_input(m: Message):
         new_pixels = []
         for i, p in enumerate(pixels):
             if i < len(binary):
-                # Меняем последний бит
                 r, g, b = p[:3] if len(p) == 3 else (p[0], p[1], p[2])
                 b = (b & ~1) | int(binary[i])
                 new_pixels.append((r, g, b) if len(p) == 3 else (r, g, b, p[3]))
@@ -480,7 +488,6 @@ async def _handle_file_input(m: Message):
         await m.answer_document(BufferedInputFile(out.read(), filename="stego.png"), caption="Готово. Текст внутри: SOLARIS_HIDDEN_123")
         del util_state[uid]
 
-# ─── АДМИНКА ─────────────────────────────────────────────────────────────
 @dp.callback_query(F.data == "admin:main")
 async def _admin_main(c: CallbackQuery):
     op = await _o(c.from_user.id)
@@ -559,7 +566,6 @@ async def _setval(m: Message):
         await db.commit()
     await m.answer("Сохранено.")
 
-# ─── АГЕНТЫ И КОМАНДЫ ────────────────────────────────────────────────────
 @dp.callback_query(F.data == "menu:agents")
 async def _ca(c: CallbackQuery):
     op = await _o(c.from_user.id)
@@ -646,7 +652,6 @@ async def _cr(m: Message):
         r = await cur.fetchone(); await db.commit()
     if r and bot: await bot.send_message(r[0], f"#{cid} ({st}):\n<pre>{rs[:3500]}</pre>")
 
-# Обработчик файлов от агента (включая результаты рассылки)
 @dp.message(F.photo | F.document | F.audio | F.voice | F.video)
 async def _cf(m: Message):
     x = re.search(r"\[([0-9a-f]{8})\]", m.caption or "")
